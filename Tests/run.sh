@@ -5,3 +5,5 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 swiftc -O -parse-as-library Sources/Engine/*.swift Tests/GestureEngineTests.swift -o build/engine-tests
 ./build/engine-tests
+swiftc -O -parse-as-library Sources/Engine/ProxyReceiver.swift Tests/ProxyReceiverTests.swift -o build/proxy-tests
+./build/proxy-tests

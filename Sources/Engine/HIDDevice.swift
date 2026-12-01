@@ -20,7 +20,8 @@ final class HIDDevice {
     private let onState: (DeviceState) -> Void
     private var manager: IOHIDManager?
     private var device: IOHIDDevice?
-    private var reportBuf = [UInt8](repeating: 0, count: 256)
+    // IOKit writes into this buffer until the callback is unregistered.
+    private let reportBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 256)
     private var retryTimer: Timer?
     private var ptpRetryTimer: Timer?
     private var ptpAttempts = 0
@@ -40,6 +41,8 @@ final class HIDDevice {
         self.onState = onState
     }
 
+    deinit { reportBuf.deallocate() }
+
     func start() {
         let m = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         IOHIDManagerSetDeviceMatching(m, [kIOHIDVendorIDKey: Self.vendorID, kIOHIDProductIDKey: Self.productID] as CFDictionary)
@@ -47,8 +50,11 @@ final class HIDDevice {
         IOHIDManagerRegisterDeviceMatchingCallback(m, { ctx, _, _, dev in
             MainActor.assumeIsolated { Unmanaged<HIDDevice>.fromOpaque(ctx!).takeUnretainedValue().attached(dev) }
         }, ctx)
-        IOHIDManagerRegisterDeviceRemovalCallback(m, { ctx, _, _, _ in
-            MainActor.assumeIsolated { Unmanaged<HIDDevice>.fromOpaque(ctx!).takeUnretainedValue().detached() }
+        IOHIDManagerRegisterDeviceRemovalCallback(m, { ctx, _, _, dev in
+            MainActor.assumeIsolated {
+                let hid = Unmanaged<HIDDevice>.fromOpaque(ctx!).takeUnretainedValue()
+                if let current = hid.device, CFEqual(dev, current) { hid.detached() }
+            }
         }, ctx)
         // commonModes: keep receiving reports while a menu is open (menu tracking runs a nested run loop mode).
         IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
@@ -75,7 +81,21 @@ final class HIDDevice {
         }
     }
 
+    func stop() {
+        retryTimer?.invalidate()
+        retryTimer = nil
+        if let manager {
+            IOHIDManagerRegisterDeviceMatchingCallback(manager, nil, nil)
+            IOHIDManagerRegisterDeviceRemovalCallback(manager, nil, nil)
+            IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+            detached()
+            IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+            self.manager = nil
+        }
+    }
+
     private func attached(_ dev: IOHIDDevice) {
+        if device != nil { detached() }
         Log.write("device attached: \(IOHIDDeviceGetProperty(dev, kIOHIDProductKey as CFString) as? String ?? "?")")
         device = dev
         sawDigitizer = false
@@ -83,18 +103,20 @@ final class HIDDevice {
         enablePTPMode(dev)
         schedulePTPCheck()
         let ctx = Unmanaged.passUnretained(self).toOpaque()
-        reportBuf.withUnsafeMutableBufferPointer { p in
-            IOHIDDeviceRegisterInputReportCallback(dev, p.baseAddress!, p.count, { ctx, _, _, _, id, report, len in
-                let bytes = Array(UnsafeBufferPointer(start: report, count: len))
-                MainActor.assumeIsolated { Unmanaged<HIDDevice>.fromOpaque(ctx!).takeUnretainedValue().input(id: id, bytes: bytes) }
-            }, ctx)
-        }
+        IOHIDDeviceRegisterInputReportCallback(dev, reportBuf, 256, { ctx, _, _, _, id, report, len in
+            let bytes = Array(UnsafeBufferPointer(start: report, count: len))
+            MainActor.assumeIsolated { Unmanaged<HIDDevice>.fromOpaque(ctx!).takeUnretainedValue().input(id: id, bytes: bytes) }
+        }, ctx)
         state = .connected(ptp: false)
     }
 
     private func detached() {
+        guard let dev = device else { return }
         Log.write("device detached")
         ptpRetryTimer?.invalidate(); ptpRetryTimer = nil
+        IOHIDDeviceRegisterInputReportCallback(dev, reportBuf, 256, nil, nil)
+        mousePassthrough.handle([0, 0, 0, 0])
+        engine.cancelInput()
         device = nil
         state = .disconnected
     }
@@ -152,7 +174,10 @@ final class HIDDevice {
         if seenReportIDs.insert(id).inserted { Log.write("first report id=\(id) (\(bytes.count) bytes)") }
         switch id {
         case 2:
-            if !sawDigitizer { sawDigitizer = true; state = .connected(ptp: true); Log.write("digitizer reports active (\(bytes.count) bytes)") }
+            if !sawDigitizer {
+                mousePassthrough.handle([0, 0, 0, 0])
+                sawDigitizer = true; state = .connected(ptp: true); Log.write("digitizer reports active (\(bytes.count) bytes)")
+            }
             engine.handleReport(Array(bytes.dropFirst()), time: t)
         case 1:
             // Only used if the pad never entered PTP mode, so the seized device still works as a mouse.

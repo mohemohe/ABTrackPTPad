@@ -1,6 +1,34 @@
 import Foundation
 import Combine
 
+struct ProxyConfiguration: Equatable {
+    static let defaultPort: UInt16 = 41953
+    var enabled: Bool = false
+    var port: UInt16 = defaultPort
+    var keyData: Data?
+
+    var keyHex: String { keyData?.map { String(format: "%02x", $0) }.joined() ?? "" }
+
+    static func decodeKey(_ text: String) -> Data? {
+        let bytes = Array(text.utf8)
+        guard bytes.count == 64 else { return nil }
+        func nibble(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 48...57: return c - 48
+            case 65...70: return c - 55
+            case 97...102: return c - 87
+            default: return nil
+            }
+        }
+        var key = Data()
+        for index in stride(from: 0, to: 64, by: 2) {
+            guard let high = nibble(bytes[index]), let low = nibble(bytes[index + 1]) else { return nil }
+            key.append((high << 4) | low)
+        }
+        return key
+    }
+}
+
 /// User-adjustable settings, persisted in UserDefaults. Independent from the
 /// built-in trackpad settings in System Settings.
 @MainActor
@@ -22,9 +50,24 @@ final class Settings: ObservableObject {
     @Published var launchAtLogin: Bool { didSet { save("launchAtLogin", launchAtLogin) } }
     @Published var recordDiagnostics: Bool { didSet { save("recordDiagnostics", recordDiagnostics) } }
     @Published var language: String { didSet { save("language", language) } }                   // "system", "en", "ja"
+    @Published var proxyConfiguration: ProxyConfiguration {
+        didSet {
+            var values: [String: Any] = ["enabled": proxyConfiguration.enabled, "port": Int(proxyConfiguration.port)]
+            if proxyConfiguration.keyData != nil { values["key"] = proxyConfiguration.keyHex }
+            save("proxyConfiguration", values)
+        }
+    }
 
     // Advanced tuning (see GestureEngine for how each is used)
-    @Published var smoothing: Double { didSet { save("smoothing", smoothing) } }                 // one-euro min cutoff, Hz (lower = smoother)
+    @Published private var directSmoothing: Double { didSet { save("smoothing", directSmoothing) } }
+    @Published private var proxySmoothing: Double { didSet { save("proxySmoothing", proxySmoothing) } }
+    var smoothing: Double {
+        get { proxyConfiguration.enabled ? proxySmoothing : directSmoothing }
+        set {
+            if proxyConfiguration.enabled { proxySmoothing = newValue }
+            else { directSmoothing = newValue }
+        }
+    }
     @Published var tapTimeout: Double { didSet { save("tapTimeout", tapTimeout) } }              // s
     @Published var tapMoveThreshold: Double { didSet { save("tapMoveThreshold", tapMoveThreshold) } }   // mm
     @Published var dragLockTimeout: Double { didSet { save("dragLockTimeout", dragLockTimeout) } }      // s
@@ -53,7 +96,21 @@ final class Settings: ObservableObject {
         launchAtLogin = d("launchAtLogin", false)
         recordDiagnostics = d("recordDiagnostics", false)
         language = d("language", "system")
-        smoothing = d("smoothing", Settings.defaultSmoothing)
+        let proxy = defaults.dictionary(forKey: "proxyConfiguration") ?? [:]
+        let port = (proxy["port"] as? Int).flatMap(UInt16.init(exactly:))
+        proxyConfiguration = ProxyConfiguration(
+            enabled: proxy["enabled"] as? Bool ?? false,
+            port: port.flatMap { $0 == 0 ? nil : $0 } ?? ProxyConfiguration.defaultPort,
+            keyData: (proxy["key"] as? String).flatMap(ProxyConfiguration.decodeKey)
+        )
+        let previousCutoff = d("smoothing", Settings.defaultSmoothing)
+        directSmoothing = previousCutoff
+        // Keep the tuning of an existing proxy installation with a custom cutoff.
+        if defaults.object(forKey: "proxySmoothing") == nil {
+            let keepCustomCutoff = proxy["enabled"] as? Bool == true && previousCutoff != Settings.defaultSmoothing
+            defaults.set(keepCustomCutoff ? previousCutoff : Settings.defaultProxySmoothing, forKey: "proxySmoothing")
+        }
+        proxySmoothing = d("proxySmoothing", Settings.defaultProxySmoothing)
         tapTimeout = d("tapTimeout", Settings.defaultTapTimeout)
         tapMoveThreshold = d("tapMoveThreshold", Settings.defaultTapMoveThreshold)
         dragLockTimeout = d("dragLockTimeout", Settings.defaultDragLockTimeout)
@@ -66,6 +123,7 @@ final class Settings: ObservableObject {
     private func save(_ key: String, _ value: Any) { defaults.set(value, forKey: key) }
 
     static let defaultSmoothing = 1.5
+    static let defaultProxySmoothing = 15.0
     static let defaultTapTimeout = 0.18
     static let defaultTapMoveThreshold = 1.3
     static let defaultDragLockTimeout = 0.3
@@ -75,7 +133,7 @@ final class Settings: ObservableObject {
     static let defaultSwipeSensitivity = 1.0
 
     func resetAdvanced() {
-        smoothing = Self.defaultSmoothing
+        smoothing = proxyConfiguration.enabled ? Self.defaultProxySmoothing : Self.defaultSmoothing
         tapTimeout = Self.defaultTapTimeout
         tapMoveThreshold = Self.defaultTapMoveThreshold
         dragLockTimeout = Self.defaultDragLockTimeout

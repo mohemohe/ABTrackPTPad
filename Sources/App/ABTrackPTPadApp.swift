@@ -28,6 +28,7 @@ struct ABTrackPTPadApp: App {
         Window("ABTrackPTPad", id: "settings") {
             TabView {
                 SettingsView().tabItem { Label(L("Gestures"), systemImage: "hand.draw") }
+                InputSourceView().tabItem { Label(L("Connection"), systemImage: "antenna.radiowaves.left.and.right") }
                 AdvancedView().tabItem { Label(L("Advanced"), systemImage: "slider.horizontal.3") }
                 StatusView().tabItem { Label(L("Permissions"), systemImage: "lock.shield") }
             }

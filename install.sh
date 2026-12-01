@@ -18,7 +18,7 @@ case "${1:-install}" in
     "$LSREG" -f /Applications/ABTrackPTPad.app >/dev/null 2>&1 || true
     open /Applications/ABTrackPTPad.app
     echo "installed /Applications/ABTrackPTPad.app"
-    echo "Grant Accessibility and Input Monitoring when prompted (System Settings > Privacy & Security)."
+    echo "Grant Accessibility when prompted. Choose direct input or the Linux UDP proxy in Settings > Connection."
     ;;
   uninstall)
     osascript -e 'tell application "ABTrackPTPad" to quit' 2>/dev/null || true

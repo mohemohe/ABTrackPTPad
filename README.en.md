@@ -5,7 +5,7 @@
 A menu-bar app that turns the Amazon Basics TK053 (a Windows Precision Touchpad–compliant Bluetooth trackpad,
 officially not supported on macOS) into a multi-touch gesture trackpad on macOS.
 
-- Tested on: macOS 26.5 / Apple Silicon
+- Tested on Apple Silicon with macOS 26.5 for direct input and macOS 27.2.1 for Raspberry Pi input.
 - Target device: `amazonbasics_touchpad` (VID `0x248A` / PID `0x8208`)
 - Distribution: source only (build it yourself). Not signed or notarized by Apple.
 
@@ -62,6 +62,25 @@ was already connected, power-cycle the pad.
 
 You are done when the menu-bar icon becomes a filled hand and the *Permissions* tab says "running in PTP mode".
 
+### Connecting through a Raspberry Pi
+
+If the TK053 stays in mouse mode when paired to your Mac, you can pair it to a Pi. The Pi sets the Bluetooth name of `hci0` to uppercase `MAC` and forwards digitizer Report 2, including finger coordinates, to the Mac app. Both computers can keep their existing hostnames.
+
+1. Copy the repository's `LinuxProxy` directory to a Raspberry Pi OS or Debian machine on the same IPv4 LAN. Run the following on the Pi, replacing `MAC_LAN_IP` with the Mac's LAN address or hostname (e.g. `studio.local`).
+
+   ```sh
+   sudo ./LinuxProxy/install.sh --host MAC_LAN_IP
+   sudo cat /etc/abtrackptpad/proxy.key
+   ```
+
+2. On the Mac, open *Settings… → Connection*, select *Linux UDP proxy*, paste the Pi's 64-digit shared key, and click *Apply*. Anyone with the key can control the pointer. Both ends default to UDP port `41953`. Grant Accessibility, and allow Local Network or incoming connections if macOS prompts.
+3. For an already bonded pad, run `sudo abtrack-pair adopt AA:BB:CC:DD:EE:FF`. For a new bond, select the channel you want to dedicate to the Pi and hold the Bluetooth button for about three seconds until the indicator flashes rapidly. This replaces the previous pairing on that channel. Run `sudo abtrack-pair scan` on the Pi, then `sudo abtrack-pair pair AA:BB:CC:DD:EE:FF` with the reported address.
+4. Check the connection in the Mac app's *Permissions* tab. Touch the pad to see reports arrive, then scroll a page with two fingers. The Pi sender starts at boot. Enable *Launch ABTrackPTPad at login* in the app to start the Mac receiver automatically when you sign in.
+
+Use `sudo abtrack-pair status` to check the bond and `journalctl -u abtrackptpad-proxy -b` for sender logs. Run `sudo abtrack-pair unpair` to remove the configured pad's bond. To stop forwarding, run `sudo systemctl disable --now abtrackptpad-proxy`. To use the Mac's direct input again, select *Direct to this Mac* in *Connection* and click *Apply*.
+
+Rerun the Pi installer with `--host` to change the destination while keeping the existing key and bond. It also accepts `--port PORT` and `--key-file FILE`. UDP messages are authenticated with HMAC-SHA256. Finger coordinates travel in cleartext, so use a trusted LAN.
+
 ### Uninstall
 
 ```sh
@@ -85,6 +104,8 @@ Menu-bar hand icon → *Settings…* opens the settings window.
 - Language (System / 日本語 / English) — switches immediately
 
 **Advanced tab** — smoothing strength, tap timing and movement limits, drag-lock grace, palm/thumb zone sizes, momentum decay, three-finger swipe sensitivity, with a reset-to-defaults button.
+
+Smoothing is saved for each connection type. It defaults to 15 Hz for the proxy and 1.5 Hz for direct input. Raise it (up to 30 Hz) for faster pointer and scroll response, or lower it to reduce jitter when holding still.
 
 Changes take effect immediately.
 
@@ -125,6 +146,8 @@ The certificate is only valid on this Mac (it is not a distribution signature).
 ### Q&A: the *Permissions* tab stays at "Connected — mouse mode (waiting for PTP switch)"
 
 **Q. The pointer moves, but two-finger scrolling and gestures do nothing and the tab says "mouse mode".**
+
+On macOS 27.2.1 we verified one-finger pointer movement, two-finger scrolling, and three-finger desktop switching using the Pi proxy. [Connecting through a Raspberry Pi](#connecting-through-a-raspberry-pi)
 
 A. The pad is running in mouse mode and the switch to PTP mode did not go through. Try, in order:
 
@@ -182,7 +205,8 @@ Sources/App/
   Localization.swift    UI string lookup (L("…"))
 Resources/Info.plist
 Resources/en.lproj, ja.lproj   UI strings (English keys; to add a language, add <lang>.lproj/Localizable.strings and register it in L10n.available)
-Tests/                  GestureEngine unit tests (./Tests/run.sh, no XCTest needed)
+LinuxProxy/             Pi pairing manager, sender daemon and installer
+Tests/                  gesture and UDP receiver tests (no XCTest needed)
 build.sh                assembles the .app with swiftc only
 install.sh              build → /Applications → launch / uninstall
 make-signing-cert.sh    creates the self-signed certificate
@@ -191,7 +215,8 @@ make-signing-cert.sh    creates the self-signed certificate
 ## Development
 
 ```sh
-./Tests/run.sh                                  # engine tests
+./Tests/run.sh                                  # Mac gestures and UDP receiver
+python3 -B -m unittest discover -s LinuxProxy   # Pi sender and pairing manager
 CODESIGN_IDENTITY=ABTrackPTPad-dev ./build.sh   # build/ABTrackPTPad.app
 ```
 

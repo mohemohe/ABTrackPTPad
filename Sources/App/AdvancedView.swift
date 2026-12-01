@@ -7,8 +7,8 @@ struct AdvancedView: View {
     var body: some View {
         Form {
             Section(L("Pointer")) {
-                slider(L("Smoothing"), $settings.smoothing, 0.5...4, step: 0.1, format: "%.1f Hz",
-                       help: L("Lower is smoother but adds lag. One-euro filter cutoff."))
+                slider(L("Smoothing"), $settings.smoothing, 0.5...30, step: 0.1, format: "%.1f Hz",
+                       help: L("Higher values make the pointer and scrolling follow your fingers more closely. Lower values reduce jitter. Saved per connection type."))
             }
             Section(L("Tap")) {
                 slider(L("Tap timeout"), $settings.tapTimeout, 0.1...0.4, step: 0.01, format: "%.0f ms", scale: 1000)

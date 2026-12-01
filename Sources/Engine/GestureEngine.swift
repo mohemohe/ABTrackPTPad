@@ -52,6 +52,7 @@ final class GestureEngine {
     private var prevAngle: Double?
     private var lastTwoFingerTap = -Double.infinity
     private var swipeMotion: SwipeMotion = .horizontal
+    private var sentScrollMayBegin = false
 
     // Touch session (first finger down … last finger up)
     private var touching = false
@@ -61,7 +62,7 @@ final class GestureEngine {
     private var buttonDown = false
     private var lastTapUp = -Double.infinity
     private var tapDragging = false
-    private var dragLockPending = false
+    private var dragLockRelease: DispatchWorkItem?
 
     private var scrollHistory: [(vx: Double, vy: Double, t: Double)] = []
     private var pointerHoldUntil = 0.0          // after a finger drops out of a multi-finger gesture
@@ -77,6 +78,41 @@ final class GestureEngine {
         momentum = Momentum(settings: settings, sink: sink)
         accelSpeed = settings.pointerSpeed
         accel = PointerAcceleration(trackingSpeed: accelSpeed)
+    }
+
+    /// Discard the current contact stream without interpreting an interruption as a finger lift.
+    func cancelInput() {
+        endMode(time: prevTime, cancelled: true)
+        momentum.stop(sendEnd: true)
+        dragLockRelease?.cancel()
+        dragLockRelease = nil
+        if sink.leftDown { sink.button(.left, down: false) }
+        if sink.rightDown { sink.button(.right, down: false) }
+
+        touches.removeAll()
+        mode = .idle
+        prevTime = 0
+        lastCount = 0
+        touching = false
+        sessionStart = 0
+        maxFingers = 0
+        tapCandidate = false
+        buttonDown = false
+        tapDragging = false
+        lastTapUp = -.infinity
+        lastTwoFingerTap = -.infinity
+        pointerHoldUntil = 0
+        prevSpread = nil
+        prevAngle = nil
+        lockDx = 0
+        lockDy = 0
+        lockSpread = 0
+        lockAngle = 0
+        spreadBase = 0
+        swipeMotion = .horizontal
+        sentScrollMayBegin = false
+        scrollHistory.removeAll()
+        lastTraceKey = ""
     }
 
     // MARK: report parsing
@@ -166,8 +202,9 @@ final class GestureEngine {
             maxFingers = 0
             tapCandidate = true
             momentum.stop(sendEnd: true)
-            if dragLockPending {
-                dragLockPending = false                      // finger came back: drag continues
+            if let dragLockRelease {
+                dragLockRelease.cancel()                     // finger came back: drag continues
+                self.dragLockRelease = nil
             } else if settings.tapToClick && settings.tapDrag && n == 1 && t - lastTapUp < dragTimeout && !sink.leftDown {
                 tapDragging = true
                 sink.button(.left, down: true)
@@ -197,10 +234,15 @@ final class GestureEngine {
         let countChanged = n != lastCount
         if countChanged { dx = 0; dy = 0; dspread = 0; dangle = 0 }   // the centroid jumps when a finger is added or removed
 
+        // A finger left on the pad may still be moving at scroll speed. A full lift ends that hold,
+        // even if the last tip on the pad was an edge or thumb contact excluded from the finger count.
+        if touches.isEmpty {
+            pointerHoldUntil = 0
+        } else if n < lastCount && lastCount >= 2 {
+            pointerHoldUntil = t + liftHoldTime
+        }
+
         if countChanged {
-            // The pad sometimes loses one finger for a few frames mid-gesture; the remaining finger is
-            // still moving at scroll speed, so hold pointer motion briefly instead of flinging the cursor.
-            if n < lastCount && lastCount >= 2 { pointerHoldUntil = t + liftHoldTime }
             endMode(time: t)
             switch n {
             case 0: mode = .idle
@@ -212,7 +254,8 @@ final class GestureEngine {
                 tapDragging = false
             default: mode = .multiUndecided; lockDx = 0; lockDy = 0
             }
-            if n == 2 && !sink.leftDown { sink.scroll(dx: 0, dy: 0, phase: .mayBegin, momentum: .none, natural: settings.naturalScroll) }
+            sentScrollMayBegin = n == 2 && !sink.leftDown
+            if sentScrollMayBegin { sink.scroll(dx: 0, dy: 0, phase: .mayBegin, momentum: .none, natural: settings.naturalScroll) }
             lastCount = n
         }
 
@@ -265,13 +308,7 @@ final class GestureEngine {
         if n == 0 && touching {
             touching = false
             if tapDragging {
-                dragLockPending = true                       // keep the button down for a moment (drag lock)
-                DispatchQueue.main.asyncAfter(deadline: .now() + dragLockTimeout) { [weak self] in
-                    guard let self, self.dragLockPending else { return }
-                    self.dragLockPending = false
-                    self.tapDragging = false
-                    self.sink.button(.left, down: false)
-                }
+                scheduleDragRelease()
             } else if settings.tapToClick && tapCandidate && !buttonDown {
                 switch maxFingers {
                 case 1: sink.click(.left); lastTapUp = t
@@ -350,39 +387,48 @@ final class GestureEngine {
     private func hDelta(_ dx: Double) -> Double { (settings.invertSwipeH ? -dx : dx) / swipeSpaceMM }
     private func vDelta(_ dy: Double) -> Double { (settings.invertSwipeV ? dy : -dy) / swipeMissionMM }
 
-    private func endMode(time t: TimeInterval) {
+    private func scheduleDragRelease() {
+        dragLockRelease?.cancel()
+        let release = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.dragLockRelease = nil
+            self.tapDragging = false
+            self.sink.button(.left, down: false)
+        }
+        dragLockRelease = release
+        DispatchQueue.main.asyncAfter(deadline: .now() + dragLockTimeout, execute: release)
+    }
+
+    private func endMode(time t: TimeInterval, cancelled: Bool = false) {
+        let phase: Phase = cancelled ? .cancelled : .ended
         switch mode {
         case .twoUndecided:
-            if !sink.leftDown { sink.scroll(dx: 0, dy: 0, phase: .cancelled, momentum: .none, natural: settings.naturalScroll) }
+            if sentScrollMayBegin { sink.scroll(dx: 0, dy: 0, phase: .cancelled, momentum: .none, natural: settings.naturalScroll) }
         case .scroll:
-            sink.scroll(dx: 0, dy: 0, phase: .ended, momentum: .none, natural: settings.naturalScroll)
+            sink.scroll(dx: 0, dy: 0, phase: phase, momentum: .none, natural: settings.naturalScroll)
             // Momentum only if the fingers were still moving when they left the pad.
             if trace {
                 let last = scrollHistory.last.map { String(format: "v=(%.0f,%.0f) age=%.0fms", $0.vx, $0.vy, (t - $0.t) * 1000) } ?? "no history"
                 Log.write("scroll ended: \(last) history=\(scrollHistory.count) momentum=\(settings.momentumScroll)")
             }
-            if settings.momentumScroll, let last = scrollHistory.last, t - last.t < 0.05, hypot(last.vx, last.vy) > 40 {
+            if !cancelled, settings.momentumScroll, let last = scrollHistory.last, t - last.t < 0.05, hypot(last.vx, last.vy) > 40 {
                 let vx = scrollHistory.map(\.vx).reduce(0, +) / Double(scrollHistory.count)
                 let vy = scrollHistory.map(\.vy).reduce(0, +) / Double(scrollHistory.count)
                 momentum.start(vx: vx, vy: vy)
             }
             scrollHistory.removeAll()
         case .pinch:
-            sink.magnify(0, phase: .ended)
+            sink.magnify(0, phase: phase)
         case .rotate:
-            sink.rotate(0, phase: .ended)
+            sink.rotate(0, phase: phase)
         case .drag3:
             // Same grace period as tap-drag: lifting all fingers briefly keeps the drag alive.
-            dragLockPending = true
-            tapDragging = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + dragLockTimeout) { [weak self] in
-                guard let self, self.dragLockPending else { return }
-                self.dragLockPending = false
-                self.tapDragging = false
-                self.sink.button(.left, down: false)
+            if !cancelled {
+                tapDragging = true
+                scheduleDragRelease()
             }
         case .swipeH, .swipeV:
-            sink.dockSwipe(delta: 0, motion: swipeMotion, phase: .ended)
+            sink.dockSwipe(delta: 0, motion: swipeMotion, phase: phase)
         default:
             break
         }

@@ -5,7 +5,7 @@
 Amazon Basics TK053(Windows Precision Touchpad 準拠の Bluetooth トラックパッド。公式には macOS 非対応)を、
 macOS でマルチタッチジェスチャ付きトラックパッドとして使うためのメニューバー常駐アプリです。
 
-- 動作確認環境: macOS 26.5 / Apple Silicon
+- 動作確認環境: Apple Silicon、直接接続は macOS 26.5、Raspberry Pi 経由は macOS 27.2.1
 - 対象デバイス: `amazonbasics_touchpad`(VID `0x248A` / PID `0x8208`)
 - 配布形態: ソースのみ(自分でビルド)。Apple の署名・公証はしていません
 
@@ -61,6 +61,25 @@ macOS は起動中のプロセスに後から付けた権限を反映しない�
 
 メニューバーのアイコンが塗りつぶしの手になり、「権限」タブが「PTP モードで動作中」になれば完了です。
 
+### Raspberry Pi 経由で接続する
+
+Mac への直接接続でマウスモードになる場合は、TK053 を Raspberry Pi にペアリングできます。Pi は Bluetooth アダプター `hci0` の名前を大文字の `MAC` に設定し、指の座標を含む Report 2 を LAN 経由で Mac アプリに送ります。Mac と Pi のコンピュータ名はそのまま使えます。
+
+1. 同じ IPv4 LAN にある Raspberry Pi OS / Debian の Pi に、このリポジトリの `LinuxProxy` ディレクトリをコピーします。Pi で次を実行し、`MAC_LAN_IP` を Mac の LAN アドレスまたは名前（例 `studio.local`）に置き換えてください。
+
+   ```sh
+   sudo ./LinuxProxy/install.sh --host MAC_LAN_IP
+   sudo cat /etc/abtrackptpad/proxy.key
+   ```
+
+2. Mac アプリの「設定…」→「接続」で「Linux UDP プロキシ」を選び、Pi に表示した 64 桁の共有鍵を貼り付けて「適用」を押します。鍵を持つ端末はポインタを操作できます。両端のポートは既定で UDP `41953` です。Mac でアクセシビリティを許可し、ローカルネットワークや受信接続の確認が出た場合も許可してください。
+3. Pi に登録済みなら `sudo abtrack-pair adopt AA:BB:CC:DD:EE:FF` でその登録を使えます。新規の場合は Pi 用のチャンネルを選び、Bluetooth ボタンを約 3 秒長押しして速く点滅させます。そのチャンネルの以前のペアリングは置き換わります。Pi で `sudo abtrack-pair scan` を実行し、表示されたアドレスで `sudo abtrack-pair pair AA:BB:CC:DD:EE:FF` を実行してください。
+4. Mac の「権限」タブで Pi の接続を確認し、パッドに触れてレポートが届くことと、2 本指でページがスクロールすることを確認します。送信デーモンは Pi の起動時に開始します。Mac 側も自動起動したい場合はアプリの「ログイン時に ABTrackPTPad を起動」を有効にしてください。
+
+`sudo abtrack-pair status` でペアリング状態、`journalctl -u abtrackptpad-proxy -b` で送信側ログを確認できます。`sudo abtrack-pair unpair` で登録中のパッドを解除します。転送だけ止める場合は `sudo systemctl disable --now abtrackptpad-proxy`、Mac を直接接続に戻す場合は「接続」で「この Mac に直接接続」を選んで「適用」を押します。
+
+宛先の変更は `install.sh --host` を再実行してください。既存の鍵とペアリングを引き継ぎます。`--port PORT` と `--key-file FILE` でも指定できます。UDP の内容は HMAC-SHA256 による認証付きで、指の座標は平文です。信頼できる LAN で使用してください。
+
 ### アンインストール
 
 ```sh
@@ -84,6 +103,8 @@ macOS は起動中のプロセスに後から付けた権限を反映しない�
 - 言語(システムに従う / 日本語 / English)— 即時切替
 
 **詳細 タブ** — 平滑化の強さ、タップの判定時間・移動許容、ドラッグロックの猶予、手のひら・親指ゾーンの幅、慣性の減衰、3 本指スワイプの感度。「既定値に戻す」ボタン付き
+
+「平滑化」は接続方法ごとに保存されます。既定はプロキシ接続で 15 Hz、直接接続で 1.5 Hz です。カーソルやスクロールの追従を速くするには値を上げ（最大 30 Hz）、静止時の細かな揺れを抑えるには値を下げてください。
 
 変更は即時反映されます。
 
@@ -124,6 +145,8 @@ CODESIGN_IDENTITY=ABTrackPTPad-dev ./install.sh   # 以後のビルド・イン�
 ### Q&A: 「権限」タブが「接続 — マウスモード(PTP 切替待ち)」のまま切り替わらない
 
 **Q. カーソルは動くのに、2 本指スクロールやジェスチャが効かず、権限タブが「マウスモード」のままです。**
+
+macOS 27.2.1 では Pi 経由で 1 本指のカーソル、2 本指のスクロール、3 本指の仮想デスクトップ移動が動くことを実機で確認しました。[Raspberry Pi 経由で接続する](#raspberry-pi-経由で接続する)
 
 A. パッドがマウスモードで動いており、PTP モードへの切り替えが通っていません。次の順に試してください。
 
@@ -179,7 +202,8 @@ Sources/App/
   Localization.swift    UI 文字列の切替(L("…"))
 Resources/Info.plist
 Resources/en.lproj, ja.lproj   UI 文字列(英語がキー。言語を足すには <lang>.lproj/Localizable.strings を追加し L10n.available に登録)
-Tests/                  GestureEngine の単体テスト(./Tests/run.sh、XCTest 不要)
+LinuxProxy/             Pi のペアリング管理、送信デーモン、インストーラ
+Tests/                  ジェスチャーと UDP 受信のテスト (XCTest 不要)
 build.sh                swiftc だけで .app を組み立てる
 install.sh              build → /Applications → 起動 / uninstall
 make-signing-cert.sh    自己署名証明書の作成
@@ -188,7 +212,8 @@ make-signing-cert.sh    自己署名証明書の作成
 ## 開発
 
 ```sh
-./Tests/run.sh                                  # エンジンのテスト
+./Tests/run.sh                                  # Mac のジェスチャーと UDP 受信
+python3 -B -m unittest discover -s LinuxProxy   # Pi の送信とペアリング管理
 CODESIGN_IDENTITY=ABTrackPTPad-dev ./build.sh   # build/ABTrackPTPad.app
 ```
 

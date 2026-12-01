@@ -1,1 +1,21 @@
 /* English is the development language; keys are used as-is. */
+
+/* Connection tab and proxy status */
+"Connection" = "Connection";
+"Trackpad connection" = "Trackpad connection";
+"Direct to this Mac" = "Direct to this Mac";
+"Linux UDP proxy" = "Linux UDP proxy";
+"UDP port" = "UDP port";
+"Enter a port from 1 to 65535." = "Enter a port from 1 to 65535.";
+"Shared key" = "Shared key";
+"The shared key must contain 64 hexadecimal characters." = "The shared key must contain 64 hexadecimal characters.";
+"Generate key" = "Generate key";
+"Copy key" = "Copy key";
+"Copied" = "Copied";
+"Enter the same port and shared key on the Raspberry Pi." = "Enter the same port and shared key on the Raspberry Pi.";
+"Apply" = "Apply";
+"Grant Accessibility to control the pointer and perform gestures." = "Grant Accessibility to control the pointer and perform gestures.";
+"Proxy: waiting for Raspberry Pi" = "Proxy: waiting for Raspberry Pi";
+"Proxy connected: touch the trackpad" = "Proxy connected: touch the trackpad";
+"Proxy: receiving trackpad input" = "Proxy: receiving trackpad input";
+"Proxy: accessibility permission required" = "Proxy: accessibility permission required";

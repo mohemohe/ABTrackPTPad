@@ -27,6 +27,8 @@
     </array>
     <key>LSUIElement</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Receive trackpad input from your Linux proxy on the local network.</string>
     <key>NSHumanReadableCopyright</key>
     <string>MIT License</string>
 </dict>

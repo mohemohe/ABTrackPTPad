@@ -8,14 +8,21 @@ struct StatusView: View {
         Form {
             Section(L("Permissions")) {
                 permissionRow(L("Accessibility"), granted: status.accessibility, pane: "Privacy_Accessibility")
-                permissionRow(L("Input Monitoring"), granted: status.inputMonitoring, pane: "Privacy_ListenEvent")
-                if !(status.accessibility && status.inputMonitoring) {
-                    Text(L("Grant both to use the trackpad. A rebuilt app counts as a new program: remove the old entry and enable the new one."))
+                if !settings.proxyConfiguration.enabled {
+                    permissionRow(L("Input Monitoring"), granted: status.inputMonitoring, pane: "Privacy_ListenEvent")
+                }
+                if !status.accessibility || (!settings.proxyConfiguration.enabled && !status.inputMonitoring) {
+                    Text(settings.proxyConfiguration.enabled
+                         ? L("Grant Accessibility to control the pointer and perform gestures.")
+                         : L("Grant both to use the trackpad. A rebuilt app counts as a new program: remove the old entry and enable the new one."))
                         .font(.caption).foregroundStyle(.secondary)
                     Button(L("Request permissions")) { status.requestPermissions() }
                 }
             }
             Section(L("Trackpad")) {
+                LabeledContent(L("Trackpad connection")) {
+                    Text(settings.proxyConfiguration.enabled ? L("Linux UDP proxy") : L("Direct to this Mac"))
+                }
                 LabeledContent(L("Status")) { Text(deviceText) }
                 if let err = status.hidError {
                     Text(err).font(.caption).foregroundStyle(.red)
@@ -60,6 +67,9 @@ struct StatusView: View {
     }
 
     private var deviceText: String {
+        if settings.proxyConfiguration.enabled {
+            return status.summary
+        }
         switch status.device {
         case .noPermission: return L("Cannot open: permission missing")
         case .disconnected: return L("Not connected (pair it over Bluetooth)")

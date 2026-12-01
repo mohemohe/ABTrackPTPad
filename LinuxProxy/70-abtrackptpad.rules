@@ -1,0 +1,1 @@
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", SUBSYSTEMS=="hid", KERNELS=="0005:248A:8208.*", GROUP="abtrackptpad", MODE="0640"

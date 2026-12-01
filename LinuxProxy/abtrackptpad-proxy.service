@@ -1,0 +1,23 @@
+[Unit]
+Description=Forward the registered Amazon Basics Bluetooth trackpad to ABTrackPTPad
+Wants=bluetooth.service network-online.target
+After=bluetooth.service network-online.target
+
+[Service]
+User=abtrackptpad
+Group=abtrackptpad
+ExecStart=/usr/bin/python3 -I /usr/local/lib/abtrackptpad/sender.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

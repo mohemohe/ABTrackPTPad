@@ -1,0 +1,370 @@
+#!/usr/bin/python3
+"""Manage the Bluetooth trackpad used by the ABTrackPTPad Linux proxy."""
+import argparse
+from contextlib import contextmanager, nullcontext, suppress
+import fcntl
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+
+BLUEZ = "org.bluez"
+DEVICE = "org.bluez.Device1"
+ADAPTER = "org.bluez.Adapter1"
+MANAGER = "org.bluez.AgentManager1"
+AGENT = "org.bluez.Agent1"
+PROPS = "org.freedesktop.DBus.Properties"
+ADAPTER_PATH = "/org/bluez/hci0"
+STATE = Path("/var/lib/abtrackptpad")
+ADDRESS = re.compile(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}")
+
+
+def address(text):
+    value = text.upper()
+    if not ADDRESS.fullmatch(value):
+        raise ValueError("expected a Bluetooth address such as AA:BB:CC:DD:EE:FF")
+    return value
+
+
+def identity(props):
+    """A known PnP ID takes precedence over the advertised channel name."""
+    modalias = str(props.get("Modalias", "")).lower()
+    if modalias:
+        return bool(re.fullmatch(r"(?:usb|bluetooth):v248ap8208d[0-9a-f]{4}", modalias))
+    name = re.sub(r"[ _-]+", "", str(props.get("Name", "")).casefold())
+    return bool(re.fullmatch(r"amazonbasics(?:touchpad|trackpad)[12]?|amazontp[12]", name))
+
+
+def bonded(props):
+    # Older BlueZ releases expose only Paired.
+    return bool(props.get("Bonded", props.get("Paired", False)))
+
+
+def binding():
+    try:
+        return address((STATE / "device").read_text().strip())
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def locked_state():
+    STATE.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fd = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another pairing operation is running") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def save_binding(addr):
+    if binding() == addr:
+        return
+    with tempfile.NamedTemporaryFile("w", dir=STATE, prefix=".device-", delete=False) as tmp:
+        name = Path(tmp.name)
+        try:
+            tmp.write(addr + "\n")
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o644)
+            os.fsync(tmp.fileno())
+            os.replace(name, STATE / "device")
+        finally:
+            name.unlink(missing_ok=True)
+
+
+def wait(seconds):
+    loop = GLib.MainLoop()
+    GLib.timeout_add(max(1, round(seconds * 1000)), lambda: (loop.quit(), False)[1])
+    loop.run()
+
+
+def invoke(method, timeout):
+    # Pair may ask this process's Agent1 for confirmation before it replies.
+    loop = GLib.MainLoop()
+    errors = []
+
+    def failed(exc):
+        errors.append(exc)
+        loop.quit()
+
+    method(reply_handler=loop.quit, error_handler=failed, timeout=timeout)
+    loop.run()
+    if errors:
+        raise errors[0]
+
+
+@contextmanager
+def pairing_agent(bluez, target):
+    class Rejected(dbus.DBusException):
+        _dbus_error_name = "org.bluez.Error.Rejected"
+
+    def check(path):
+        if str(path) != str(target):
+            raise Rejected()
+
+    class Agent(dbus.service.Object):
+        @dbus.service.method(AGENT, in_signature="o", out_signature="")
+        def RequestAuthorization(self, device):
+            check(device)
+
+        @dbus.service.method(AGENT, in_signature="ou", out_signature="")
+        def RequestConfirmation(self, device, passkey):
+            check(device)
+
+        @dbus.service.method(AGENT, in_signature="os", out_signature="")
+        def AuthorizeService(self, device, uuid):
+            check(device)
+
+        @dbus.service.method(AGENT, in_signature="o", out_signature="s")
+        def RequestPinCode(self, device):
+            raise Rejected()
+
+        @dbus.service.method(AGENT, in_signature="o", out_signature="u")
+        def RequestPasskey(self, device):
+            raise Rejected()
+
+        @dbus.service.method(AGENT, in_signature="", out_signature="")
+        def Cancel(self):
+            pass
+
+        @dbus.service.method(AGENT, in_signature="", out_signature="")
+        def Release(self):
+            pass
+
+    path = dbus.ObjectPath("/io/github/abtrackptpad/agent")
+    agent = Agent(bluez.bus, path)
+    manager = bluez.iface("/org/bluez", MANAGER)
+    manager.RegisterAgent(path, "NoInputNoOutput", timeout=5)
+    try:
+        yield
+    finally:
+        with suppress(dbus.DBusException):
+            manager.UnregisterAgent(path, timeout=5)
+        agent.remove_from_connection()
+
+
+class BlueZ:
+    def __init__(self):
+        self.bus = dbus.SystemBus()
+        self.manager = self.iface("/", "org.freedesktop.DBus.ObjectManager")
+        self.adapter = self.iface(ADAPTER_PATH, ADAPTER)
+        self.props = self.iface(ADAPTER_PATH, PROPS)
+
+    def iface(self, path, interface):
+        return dbus.Interface(self.bus.get_object(BLUEZ, str(path), introspect=False), interface)
+
+    def devices(self):
+        return [(path, d[DEVICE]) for path, d in self.manager.GetManagedObjects(timeout=8).items()
+                if DEVICE in d and str(d[DEVICE].get("Adapter")) == ADAPTER_PATH]
+
+    def find(self, addr):
+        for path, props in self.devices():
+            if str(props.get("Address", "")).upper() == addr:
+                return path, props
+        return None, {}
+
+    def state(self, path):
+        return self.iface(path, PROPS).GetAll(DEVICE, timeout=5)
+
+    @contextmanager
+    def discovery(self):
+        discovery_filter = dbus.Dictionary({"Transport": dbus.String("le", variant_level=1)}, signature="sv")
+        self.adapter.SetDiscoveryFilter(discovery_filter, timeout=5)
+        self.adapter.StartDiscovery(timeout=10)
+        try:
+            yield
+        finally:
+            with suppress(dbus.DBusException):
+                self.adapter.StopDiscovery(timeout=5)
+
+    @contextmanager
+    def locate(self, addr):
+        path, props = self.find(addr)
+        if bonded(props):
+            yield path, props
+            return
+        print("Waiting for the selected pad to advertise on its pairing channel.", flush=True)
+        with self.discovery():
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                path, props = self.find(addr)
+                if path and props.get("RSSI") is not None and (props.get("Name") or props.get("Modalias")):
+                    yield path, props
+                    return
+                wait(0.5)
+        raise ValueError("no advertisement for that address; run scan to check its current channel address")
+
+    def set_alias(self):
+        changed = str(self.props.Get(ADAPTER, "Alias", timeout=5)) != "MAC"
+        # Get(Alias) can return the system name even when no persistent alias is stored.
+        # The proxy does not introspect. Supply the variant in Properties.Set(ssv).
+        self.props.Set(ADAPTER, "Alias", dbus.String("MAC", variant_level=1), timeout=5)
+        deadline = time.monotonic() + 3
+        while str(self.props.Get(ADAPTER, "Alias", timeout=5)) != "MAC":
+            if time.monotonic() >= deadline:
+                raise ValueError("could not set hci0 Bluetooth alias to MAC")
+            wait(0.1)
+        print("The Pi's persistent hci0 Bluetooth alias is MAC.", flush=True)
+        return changed
+
+    def pair(self, path):
+        with pairing_agent(self, path):
+            try:
+                invoke(self.iface(path, DEVICE).Pair, 60)
+            except dbus.DBusException as exc:
+                if exc.get_dbus_name() not in ("org.bluez.Error.ConnectionAttemptFailed", "org.bluez.Error.Failed",
+                                              "org.bluez.Error.AlreadyExists"):
+                    raise
+                if not bonded(self.state(path)):
+                    raise
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if bonded(self.state(path)):
+                return
+            wait(0.25)
+        raise ValueError("BlueZ did not report a persistent bond; retry pair")
+
+    def connect(self, path, reconnect):
+        dev = self.iface(path, DEVICE)
+        if reconnect:
+            invoke(dev.Disconnect, 10)
+        deadline = time.monotonic() + 20
+        attempted = 0.0
+        while time.monotonic() < deadline:
+            state = self.state(path)
+            if state.get("Connected") and state.get("ServicesResolved"):
+                return state
+            if not state.get("Connected") and time.monotonic() >= attempted:
+                try:
+                    invoke(dev.Connect, 8)
+                except dbus.DBusException as exc:
+                    print(f"Connect: {exc.get_dbus_name()}", file=sys.stderr)
+                attempted = time.monotonic() + 4
+            wait(0.5)
+        return self.state(path)
+
+
+def require_supported(props):
+    if not identity(props):
+        raise ValueError("the selected device does not match TK053 (advertised name or VID 248A / PID 8208)")
+
+
+def configure(bluez, action, addr, bound):
+    if bound and bound != addr:
+        raise ValueError(f"{bound} is already configured; use unpair before selecting a different address")
+    selection = bluez.locate(addr) if action == "pair" else nullcontext(bluez.find(addr))
+    with selection as (path, props):
+        if action == "adopt" and not bonded(props):
+            raise ValueError("no existing TK053 bond at this address; use pair")
+        require_supported(props)
+        was_bonded = bonded(props)
+        alias_changed = bluez.set_alias()
+        if not was_bonded:
+            print(f"Pairing with {addr}…", flush=True)
+            bluez.pair(path)
+    props = bluez.connect(path, reconnect=was_bonded and alias_changed and props.get("Connected"))
+    require_supported(props)
+    if not bonded(props):
+        raise ValueError("the bond disappeared before configuration completed")
+    if not props.get("Trusted"):
+        bluez.iface(path, PROPS).Set(DEVICE, "Trusted", dbus.Boolean(True, variant_level=1), timeout=5)
+    addr = address(str(props["Address"]))
+    save_binding(addr)
+    state = "connected and resolved" if props.get("Connected") and props.get("ServicesResolved") else "waiting for the pad to reconnect"
+    print(f"Configured {addr}, bonded and trusted, {state}. Bluetooth alias: MAC.")
+
+
+def unpair(bluez, addr):
+    if not addr:
+        print("No pad is configured.")
+        return
+    path, props = bluez.find(addr)
+    if path and bonded(props):
+        require_supported(props)
+        bluez.adapter.RemoveDevice(dbus.ObjectPath(path), timeout=15)
+        if bonded(bluez.find(addr)[1]):
+            raise ValueError("the target remains bonded; configuration retained")
+    (STATE / "device").unlink()
+    print(f"Unbound {addr}. hci0 Bluetooth alias is unchanged.")
+
+
+def status(bluez, addr):
+    alias = str(bluez.props.Get(ADAPTER, "Alias", timeout=5))
+    print(f"hci0 Bluetooth alias: {alias}")
+    if not addr:
+        print("No pad is configured.")
+        return
+    _, props = bluez.find(addr)
+    print(f"Configured {addr}. " + " ".join(f"{key}={bool(props.get(key))}" for key in
+                                            ("Paired", "Connected", "Trusted", "ServicesResolved")))
+    if not bonded(props):
+        print("No BlueZ bond found for the configured address.")
+
+
+def scan(bluez):
+    print("Scanning hci0 for TK053 pads (15 seconds)…", flush=True)
+    seen = set()
+    with bluez.discovery():
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            for _, props in bluez.devices():
+                addr = str(props["Address"]).upper()
+                if addr not in seen and identity(props) and (props.get("RSSI") is not None or bonded(props)):
+                    print(addr, props.get("Name", "TK053"), "bonded" if bonded(props) else "advertising", flush=True)
+                    seen.add(addr)
+            wait(0.5)
+    if not seen:
+        print("No TK053 found. Hold the desired channel button for three seconds and scan again.")
+
+
+def main():
+    global dbus, GLib
+    parser = argparse.ArgumentParser(description=__doc__)
+    cmds = parser.add_subparsers(dest="action", required=True)
+    cmds.add_parser("scan", help="list matching channel addresses")
+    cmds.add_parser("status", help="show the configured pad, bond and adapter alias")
+    for cmd in ("pair", "adopt"):
+        cmds.add_parser(cmd, help="configure a new or existing bond" if cmd == "pair" else
+                        "configure an already bonded pad").add_argument("address", type=address)
+    cmds.add_parser("unpair", help="remove only the configured pad's bond and binding")
+    args = parser.parse_args()
+    import dbus
+    import dbus.service
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+    DBusGMainLoop(set_as_default=True)
+    bluez = BlueZ()
+    bluez.props.GetAll(ADAPTER, timeout=5)  # Require a live adapter even before clearing an absent bond.
+    if args.action == "scan":
+        scan(bluez)
+    elif args.action == "status":
+        status(bluez, binding())
+    else:
+        if os.geteuid() != 0:
+            raise ValueError("run pair, adopt and unpair with sudo")
+        with locked_state():
+            current = binding()
+            if args.action == "unpair":
+                unpair(bluez, current)
+            else:
+                configure(bluez, args.action, args.address, current)
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, ImportError) as exc:
+        sys.exit(str(exc))
+    except Exception as exc:
+        if hasattr(exc, "get_dbus_name"):
+            sys.exit(f"BlueZ: {exc.get_dbus_name()}: {exc.get_dbus_message()}")
+        raise

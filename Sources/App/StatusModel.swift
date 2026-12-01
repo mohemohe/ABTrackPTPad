@@ -19,22 +19,39 @@ final class StatusModel: ObservableObject {
 
     private let settings: Settings
     private let diagnostics = Diagnostics()
-    private var hid: HIDDevice!
+    private let engine: GestureEngine
+    private var hid: HIDDevice?
+    private var usingProxy = false
+    private var proxyCount = 0
+    private var proxyLastReport: Date?
+    private lazy var receiver = ProxyReceiver(onReport: { [weak self] report, time in
+        self?.proxyInput(report, time: time)
+    }, onConnection: { [weak self] connected in
+        guard let self, self.usingProxy else { return }
+        self.device = connected ? .connected(ptp: false) : .disconnected
+        Log.write(connected ? "Proxy session connected" : "Proxy session disconnected")
+    }, onReset: { [weak self] in
+        self?.engine.cancelInput()
+    }, onError: { [weak self] error in
+        self?.hidError = error
+        if let error { Log.write(error) }
+    })
     private var timer: Timer?
     private var lastCount = 0
     private var cancellables = Set<AnyCancellable>()
 
     init(settings: Settings) {
         self.settings = settings
-        let engine = GestureEngine(settings: settings, sink: CGEventSink())
-        hid = HIDDevice(engine: engine, diagnostics: diagnostics) { [weak self] state in
-            self?.device = state
-        }
+        engine = GestureEngine(settings: settings, sink: CGEventSink())
         Log.write("ABTrackPTPad \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "") starting")
         refreshPermissions()
-        requestPermissions()
-        Log.write("permissions: accessibility=\(accessibility) inputMonitoring=\(inputMonitoring)")
-        hid.start()
+        settings.$proxyConfiguration
+            .removeDuplicates()
+            .sink { [weak self] config in self?.configureInput(config) }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in self?.stopInput() }
+            .store(in: &cancellables)
 
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -50,20 +67,63 @@ final class StatusModel: ObservableObject {
             .store(in: &cancellables)
     }
 
+    private func stopInput() {
+        hid?.stop()
+        hid = nil
+        if usingProxy { receiver.stop() }
+        engine.cancelInput()
+    }
+
+    private func configureInput(_ config: ProxyConfiguration) {
+        stopInput()
+        usingProxy = config.enabled
+        device = .disconnected
+        hidError = nil
+        lastReport = nil
+        lastCount = 0
+        reportsPerSecond = 0
+        proxyLastReport = nil
+        proxyCount = 0
+        requestPermissions()
+        if config.enabled {
+            Log.write("UDP proxy selected, port \(config.port), accessibility=\(accessibility)")
+            receiver.start(port: config.port, key: config.keyData ?? Data())
+        } else {
+            let direct = HIDDevice(engine: engine, diagnostics: diagnostics) { [weak self] state in
+                self?.device = state
+            }
+            hid = direct
+            direct.start()
+        }
+    }
+
+    private func proxyInput(_ report: [UInt8], time: TimeInterval) {
+        if device != .connected(ptp: true) {
+            device = .connected(ptp: true)
+            Log.write("Proxy digitizer reports active (Report 2, \(report.count) bytes)")
+        }
+        proxyLastReport = Date()
+        proxyCount += 1
+        if diagnostics.enabled { diagnostics.record(id: 2, bytes: [2] + report) }
+        if accessibility { engine.handleReport(report, time: time) }
+    }
+
     private func tick() {
         let hadAccessibility = accessibility
         refreshPermissions()
         // macOS does not apply a newly granted HID permission to an already-running process:
         // IOHIDManagerOpen keeps failing until the app is relaunched. Do that automatically.
-        if !hadAccessibility && accessibility && device == .noPermission {
+        if hadAccessibility && !accessibility { engine.cancelInput() }
+        if !usingProxy && !hadAccessibility && accessibility && device == .noPermission {
             Log.write("permission granted while running — relaunching")
             relaunch()
             return
         }
-        lastReport = hid.lastReport
-        hidError = hid.openError
-        reportsPerSecond = hid.reportCount - lastCount
-        lastCount = hid.reportCount
+        lastReport = hid?.lastReport ?? proxyLastReport
+        if let hid { hidError = hid.openError }
+        let count = hid?.reportCount ?? proxyCount
+        reportsPerSecond = count - lastCount
+        lastCount = count
     }
 
     private func refreshPermissions() {
@@ -74,7 +134,7 @@ final class StatusModel: ObservableObject {
     /// Shows the system prompts and creates the entries in System Settings.
     func requestPermissions() {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-        _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        if !usingProxy { _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) }
         refreshPermissions()
     }
 
@@ -115,6 +175,14 @@ final class StatusModel: ObservableObject {
     var launchAtLoginEffective: Bool { SMAppService.mainApp.status == .enabled }
 
     var summary: String {
+        if usingProxy {
+            if !accessibility { return L("Proxy: accessibility permission required") }
+            switch device {
+            case .connected(ptp: true): return L("Proxy: receiving trackpad input")
+            case .connected(ptp: false): return L("Proxy connected: touch the trackpad")
+            default: return L("Proxy: waiting for Raspberry Pi")
+            }
+        }
         switch device {
         case .noPermission: return L("Permission required")
         case .disconnected: return L("Trackpad: not connected")

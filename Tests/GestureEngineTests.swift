@@ -43,11 +43,13 @@ func makeReport(_ contacts: [(id: Int, x: Int, y: Int)], button: Bool = false) -
 }
 
 @MainActor
-func freshEngine() -> (GestureEngine, RecordingSink) {
+func freshEngine(configure: (Settings) -> Void = { _ in }) -> (GestureEngine, RecordingSink) {
     let defaults = UserDefaults(suiteName: "io.github.knkz1114.abtrackptpad.tests")!
     defaults.removePersistentDomain(forName: "io.github.knkz1114.abtrackptpad.tests")
     let sink = RecordingSink()
-    return (GestureEngine(settings: Settings(defaults: defaults), sink: sink), sink)
+    let settings = Settings(defaults: defaults)
+    configure(settings)
+    return (GestureEngine(settings: settings, sink: sink), sink)
 }
 
 var failures = 0
@@ -61,6 +63,25 @@ func gb() -> Double { CFAbsoluteTimeGetCurrent() }
 
 @MainActor
 func runTests() {
+    do {
+        let suite = "io.github.knkz1114.abtrackptpad.tests.proxySmoothing"
+        let store = UserDefaults(suiteName: suite)!
+        store.removePersistentDomain(forName: suite)
+        defer { store.removePersistentDomain(forName: suite) }
+        let settings = Settings(defaults: store)
+        settings.smoothing = 2.8
+        settings.proxyConfiguration.enabled = true
+        check(settings.smoothing == 15, "proxy uses the responsive cutoff independently of direct input")
+        settings.smoothing = 30
+        let restored = Settings(defaults: store)
+        check(restored.smoothing == 30, "proxy cutoff survives restart")
+        restored.resetAdvanced()
+        restored.proxyConfiguration.enabled = false
+        check(restored.smoothing == 2.8, "resetting proxy tuning preserves direct input tuning")
+        store.removeObject(forKey: "proxySmoothing")
+        restored.proxyConfiguration.enabled = true
+        check(Settings(defaults: store).smoothing == 2.8, "existing custom proxy cutoff migrates")
+    }
     // 1. one finger moving right → cursor moves right
     do {
         let (e, s) = freshEngine()
@@ -156,10 +177,150 @@ func runTests() {
     }
 }
 
+@MainActor
+func runPointerHoldTests() {
+    let pair = [(0, 500, 700), (1, 800, 700)]
+    var secondUp = makeReport(pair)
+    secondUp[4] &= ~0x02
+    var bothUp = secondUp
+    bothUp[0] &= ~0x02
+
+    for liftTogether in [false, true] {
+        let (e, s) = freshEngine()
+        e.handleReport(makeReport(pair), time: 1)
+        if !liftTogether {
+            e.handleReport(secondUp, time: 1.008)
+            s.calls.removeAll()
+            e.handleReport(makeReport([(0, 550, 700)]), time: 1.016)
+            check(s.calls.isEmpty, "a moving finger left on the pad is held after a two-finger gesture")
+        }
+        e.handleReport(liftTogether ? bothUp : makeReport([]), time: 1.024)
+        e.handleReport(makeReport([(0, 500, 700)]), time: 1.032)
+        s.calls.removeAll()
+        e.handleReport(makeReport([(0, 550, 700)]), time: 1.040)
+        let moved = s.calls.contains { if case .move = $0 { return true }; return false }
+        check(moved, liftTogether ? "2 → 0 → 1 moves immediately after both tips lift" :
+                                    "2 → 1 → 0 → 1 moves immediately after the remaining tip lifts")
+    }
+    for liftEdge in [false, true] {
+        let (e, s) = freshEngine()
+        let withEdge = pair + [(2, 20, 700)]
+        e.handleReport(makeReport(withEdge), time: 1)
+        var edgeOnly = makeReport(withEdge)
+        edgeOnly[0] &= ~0x02
+        edgeOnly[4] &= ~0x02
+        e.handleReport(edgeOnly, time: 1.008)  // No active fingers, but an edge contact remains.
+        if liftEdge { e.handleReport(makeReport([]), time: 1.016) }
+        e.handleReport(makeReport([(2, 500, 700)]), time: 1.024)
+        s.calls.removeAll()
+        e.handleReport(makeReport([(2, 550, 700)]), time: 1.032)
+        let moved = s.calls.contains { if case .move = $0 { return true }; return false }
+        check(moved == liftEdge, liftEdge ? "lifting the last edge contact clears the hold" :
+                                           "an edge contact moving into the finger area keeps the hold")
+        if !liftEdge {
+            e.handleReport(makeReport([(2, 600, 700)]), time: 1.170)
+            check(s.calls.contains { if case .move = $0 { return true }; return false },
+                  "pointer movement resumes after the hold expires")
+        }
+    }
+}
+
+@MainActor
+func runCancellationTests() {
+    do {
+        let (e, s) = freshEngine()
+        e.handleReport(makeReport([(0, 500, 700)]), time: 1)
+        e.cancelInput()
+        e.cancelInput()
+        check(s.calls.isEmpty, "interrupting a tap produces no click")
+        // The missing lift for contact 0 must not turn contact 1 into a two-finger gesture.
+        e.handleReport(makeReport([(1, 800, 700)]), time: 2)
+        e.handleReport(makeReport([(1, 850, 700)]), time: 2.008)
+        check(s.calls.count == 1 && s.calls.contains { if case .move = $0 { return true } else { return false } },
+              "new stream moves the pointer using only its own contacts")
+    }
+    do {
+        let (e, s) = freshEngine()
+        e.handleReport(makeReport([(0, 500, 700)]), time: 1)
+        e.handleReport(makeReport([]), time: 1.05)
+        e.cancelInput()
+        s.calls.removeAll()
+        e.handleReport(makeReport([(0, 500, 700)]), time: 1.10)
+        check(s.calls.isEmpty, "a previous stream's tap cannot start a tap-drag")
+
+        let two = makeReport([(0, 500, 700), (1, 800, 700)])
+        e.cancelInput()
+        e.handleReport(two, time: 2)
+        e.handleReport(makeReport([]), time: 2.05)
+        e.cancelInput()
+        e.handleReport(two, time: 2.10)
+        e.handleReport(makeReport([]), time: 2.15)
+        check(!s.calls.contains(.smartZoom), "two-finger taps across a disconnect cannot trigger smart zoom")
+    }
+    do {
+        let (e, s) = freshEngine()
+        let two = [(0, 500, 700), (1, 800, 700)]
+        e.handleReport(makeReport(two, button: true), time: 1)
+        s.calls.removeAll()
+        e.cancelInput()
+        e.cancelInput()
+        e.handleReport(makeReport([]), time: 2)
+        check(s.calls == [.scroll(dx: 0, dy: 0, phase: .cancelled, momentum: .none), .button(.right, false)],
+              "disconnect releases a physical right click and cancels the pending scroll exactly once")
+        e.handleReport(makeReport([(0, 500, 700)], button: true), time: 2.1)
+        e.cancelInput()
+        check(s.calls.suffix(2) == [.button(.left, true), .button(.left, false)],
+              "a fresh physical left click is recognized and released on disconnect")
+    }
+    do {
+        var settings: Settings!
+        let (e, s) = freshEngine {
+            settings = $0
+            $0.threeFingerDrag = true
+            $0.dragLockTimeout = 0
+        }
+        let three = makeReport([(0, 500, 700), (1, 800, 700), (2, 1100, 700)])
+        e.handleReport(three, time: 1)
+        e.handleReport(makeReport([]), time: 1.1)
+        e.cancelInput()
+        check(s.calls == [.button(.left, true), .button(.left, false)], "disconnect releases a locked drag")
+
+        settings.dragLockTimeout = 60
+        e.handleReport(three, time: 2)
+        e.handleReport(makeReport([]), time: 2.1)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        check(s.leftDown, "old drag-lock deadline cannot release a later drag")
+        e.cancelInput()
+    }
+    for fingersLifted in [false, true] {
+        let (e, s) = freshEngine()
+        var t = 1.0
+        for y in stride(from: 600, through: 700, by: 5) {
+            e.handleReport(makeReport([(0, 500, y), (1, 700, y)]), time: t)
+            t += 0.008
+        }
+        if fingersLifted {
+            e.handleReport(makeReport([]), time: t)
+            check(s.calls.last == .scroll(dx: 0, dy: 0, phase: .none, momentum: .begin), "fixture starts momentum")
+        }
+        s.calls.removeAll()
+        e.cancelInput()
+        e.cancelInput()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+        if fingersLifted {
+            check(s.calls == [.scroll(dx: 0, dy: 0, phase: .none, momentum: .end)],
+                  "disconnect stops running momentum and its timer")
+        } else {
+            check(s.calls == [.scroll(dx: 0, dy: 0, phase: .cancelled, momentum: .none)],
+                  "an interrupted scroll is cancelled without starting momentum")
+        }
+    }
+}
+
 @main
 struct TestMain {
     static func main() {
-        MainActor.assumeIsolated { runTests() }
+        MainActor.assumeIsolated { runTests(); runCancellationTests(); runPointerHoldTests() }
         print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
         exit(failures == 0 ? 0 : 1)
     }

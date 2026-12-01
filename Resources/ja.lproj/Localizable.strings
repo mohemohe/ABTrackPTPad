@@ -54,7 +54,7 @@
 /* Advanced tab */
 "Advanced" = "詳細";
 "Smoothing" = "平滑化";
-"Lower is smoother but adds lag. One-euro filter cutoff." = "小さいほど滑らかになりますが遅延が増えます(一€フィルタのカットオフ周波数)。";
+"Higher values make the pointer and scrolling follow your fingers more closely. Lower values reduce jitter. Saved per connection type." = "値を上げるとカーソルとスクロールが指に素早く追従し、下げると細かな揺れを抑えます。接続方法ごとに保存します。";
 "Tap" = "タップ";
 "Tap timeout" = "タップ判定時間";
 "Tap movement limit" = "タップの移動許容";
@@ -71,3 +71,23 @@
 "Three-finger drag" = "3 本指でドラッグ";
 "Rotate with two fingers" = "2 本指で回転";
 "Smart zoom (two-finger double tap)" = "スマートズーム(2 本指でダブルタップ)";
+
+/* Connection tab and proxy status */
+"Connection" = "接続";
+"Trackpad connection" = "接続方法";
+"Direct to this Mac" = "この Mac に直接接続";
+"Linux UDP proxy" = "Linux UDP プロキシ";
+"UDP port" = "UDP ポート";
+"Enter a port from 1 to 65535." = "1〜65535 のポート番号を入力してください。";
+"Shared key" = "共有鍵";
+"The shared key must contain 64 hexadecimal characters." = "共有鍵には 64 桁の 16 進数を入力してください。";
+"Generate key" = "鍵を生成";
+"Copy key" = "鍵をコピー";
+"Copied" = "コピーしました";
+"Enter the same port and shared key on the Raspberry Pi." = "Raspberry Pi 側にも同じポート番号と共有鍵を設定してください。";
+"Apply" = "適用";
+"Grant Accessibility to control the pointer and perform gestures." = "ポインタ操作とジェスチャの実行には、アクセシビリティを許可してください。";
+"Proxy: waiting for Raspberry Pi" = "プロキシ接続 — Raspberry Pi からの入力待ち";
+"Proxy connected: touch the trackpad" = "Pi に接続済み — パッドに触れてください";
+"Proxy: receiving trackpad input" = "プロキシ接続 — トラックパッドの入力を受信中";
+"Proxy: accessibility permission required" = "プロキシ接続 — アクセシビリティの許可が必要です";
