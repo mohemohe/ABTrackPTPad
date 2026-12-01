@@ -24,6 +24,9 @@ struct StatusView: View {
                     Text(settings.proxyConfiguration.enabled ? L("Linux UDP proxy") : L("Direct to this Mac"))
                 }
                 LabeledContent(L("Status")) { Text(deviceText) }
+                if let level = status.batteryLevelText {
+                    LabeledContent(L("Battery level")) { Text(level) }
+                }
                 if let err = status.hidError {
                     Text(err).font(.caption).foregroundStyle(.red)
                 }

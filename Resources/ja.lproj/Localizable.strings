@@ -91,3 +91,6 @@
 "Proxy connected: touch the trackpad" = "Pi に接続済み — パッドに触れてください";
 "Proxy: receiving trackpad input" = "プロキシ接続 — トラックパッドの入力を受信中";
 "Proxy: accessibility permission required" = "プロキシ接続 — アクセシビリティの許可が必要です";
+"Trackpad battery: %@" = "バッテリー残量：%@";
+"Battery level" = "バッテリー残量";
+"Unavailable" = "取得できません";

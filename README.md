@@ -76,6 +76,8 @@ Mac への直接接続でマウスモードになる場合は、TK053 を Raspbe
 3. Pi に登録済みなら `sudo abtrack-pair adopt AA:BB:CC:DD:EE:FF` でその登録を使えます。新規の場合は Pi 用のチャンネルを選び、Bluetooth ボタンを約 3 秒長押しして速く点滅させます。そのチャンネルの以前のペアリングは置き換わります。Pi で `sudo abtrack-pair scan` を実行し、表示されたアドレスで `sudo abtrack-pair pair AA:BB:CC:DD:EE:FF` を実行してください。
 4. Mac の「権限」タブで Pi の接続を確認し、パッドに触れてレポートが届くことと、2 本指でページがスクロールすることを確認します。送信デーモンは Pi の起動時に開始します。Mac 側も自動起動したい場合はアプリの「ログイン時に ABTrackPTPad を起動」を有効にしてください。
 
+接続中は、Mac のメニューバーの手のアイコンをクリックするか、「設定…」→「権限」→「トラックパッド」を開くと、TK053 のバッテリー残量を確認できます。Pi は約 30 秒ごとに BlueZ から残量を読み取ります。残量を取得できない場合や旧版の送信デーモンを使用している場合は「取得できません」と表示します。
+
 `sudo abtrack-pair status` でペアリング状態、`journalctl -u abtrackptpad-proxy -b` で送信側ログを確認できます。`sudo abtrack-pair unpair` で登録中のパッドを解除します。転送だけ止める場合は `sudo systemctl disable --now abtrackptpad-proxy`、Mac を直接接続に戻す場合は「接続」で「この Mac に直接接続」を選んで「適用」を押します。
 
 宛先の変更は `install.sh --host` を再実行してください。既存の鍵とペアリングを引き継ぎます。`--port PORT` と `--key-file FILE` でも指定できます。UDP の内容は HMAC-SHA256 による認証付きで、指の座標は平文です。信頼できる LAN で使用してください。

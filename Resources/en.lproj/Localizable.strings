@@ -19,3 +19,6 @@
 "Proxy connected: touch the trackpad" = "Proxy connected: touch the trackpad";
 "Proxy: receiving trackpad input" = "Proxy: receiving trackpad input";
 "Proxy: accessibility permission required" = "Proxy: accessibility permission required";
+"Trackpad battery: %@" = "Trackpad battery: %@";
+"Battery level" = "Battery level";
+"Unavailable" = "Unavailable";

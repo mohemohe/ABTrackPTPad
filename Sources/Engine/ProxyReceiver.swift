@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Receives authenticated 20-byte TK053 digitizer payloads from the Bluetooth proxy.
+/// Receives authenticated digitizer reports and battery readings from the Bluetooth proxy.
 @MainActor
 final class ProxyReceiver {
     private static let magic = Data("ATP1".utf8)
@@ -15,6 +15,7 @@ final class ProxyReceiver {
         let nonce = SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
         var lastActivity: TimeInterval
         var sequence: UInt64?
+        var batterySequence: UInt64?
         var awaitRelease = false
 
         init(_ peer: sockaddr_in, sender: Data, time: TimeInterval) {
@@ -31,6 +32,7 @@ final class ProxyReceiver {
 
     private let onReport: ([UInt8], TimeInterval) -> Void
     private let onConnection: (Bool) -> Void
+    private let onBattery: (Int?) -> Void
     private let onReset: () -> Void
     private let onError: (String?) -> Void
     private var configuration: (port: UInt16, key: SymmetricKey)?
@@ -42,10 +44,12 @@ final class ProxyReceiver {
 
     init(onReport: @escaping ([UInt8], TimeInterval) -> Void,
          onConnection: @escaping (Bool) -> Void,
+         onBattery: @escaping (Int?) -> Void,
          onReset: @escaping () -> Void,
          onError: @escaping (String?) -> Void) {
         self.onReport = onReport
         self.onConnection = onConnection
+        self.onBattery = onBattery
         self.onReset = onReset
         self.onError = onError
     }
@@ -167,7 +171,7 @@ final class ProxyReceiver {
                 socketError("receive", code)
                 return
             }
-            guard peer.sin_family == AF_INET, count == 53 || count == 77 || count == 97 else { continue }
+            guard peer.sin_family == AF_INET, count == 53 || count == 77 || count == 78 || count == 97 else { continue }
             let packet = Data(buffer.prefix(count))
             let body = packet.dropLast(32)
             guard body.starts(with: Self.magic),
@@ -179,9 +183,13 @@ final class ProxyReceiver {
             switch (body[4], count) {
             case (0x48, 53): // H
                 challenge(fd: fd, peer: &peer, sender: sender, key: configuration.key, time: time)
-            case (0x4b, 77), (0x52, 97): // K, R
+            case (0x4b, 77), (0x52, 97), (0x42, 78): // K, R, B
                 guard let session, session.matches(peer, sender), body[21..<37] == session.nonce else { continue }
                 let sequence = body[37..<45].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                if count == 78 {
+                    acceptBattery(body[45], sequence: sequence, from: session)
+                    continue
+                }
                 let report = count == 97 ? Array(body[45..<65]) : nil
                 if let report, report[18] > 4 { continue }
                 accept(session, sequence: sequence, report: report, time: time)
@@ -189,6 +197,15 @@ final class ProxyReceiver {
                 continue
             }
         }
+    }
+
+    private func acceptBattery(_ value: UInt8, sequence: UInt64, from peer: Session) {
+        // Battery updates have their own sequence. Only input and keepalives establish
+        // a connection, advance its watchdog, or reset a gesture after a lost packet.
+        guard peer.sequence != nil, value <= 100 || value == 255 else { return }
+        if let previous = peer.batterySequence, sequence <= previous { return }
+        peer.batterySequence = sequence
+        onBattery(value == 255 ? nil : Int(value))
     }
 
     private func challenge(fd: Int32, peer: inout sockaddr_in, sender: Data, key: SymmetricKey, time: TimeInterval) {

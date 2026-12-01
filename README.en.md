@@ -77,6 +77,8 @@ If the TK053 stays in mouse mode when paired to your Mac, you can pair it to a P
 3. For an already bonded pad, run `sudo abtrack-pair adopt AA:BB:CC:DD:EE:FF`. For a new bond, select the channel you want to dedicate to the Pi and hold the Bluetooth button for about three seconds until the indicator flashes rapidly. This replaces the previous pairing on that channel. Run `sudo abtrack-pair scan` on the Pi, then `sudo abtrack-pair pair AA:BB:CC:DD:EE:FF` with the reported address.
 4. Check the connection in the Mac app's *Permissions* tab. Touch the pad to see reports arrive, then scroll a page with two fingers. The Pi sender starts at boot. Enable *Launch ABTrackPTPad at login* in the app to start the Mac receiver automatically when you sign in.
 
+While connected, click the hand icon in the Mac menu bar or open *Settings… → Permissions → Trackpad* to see the TK053's battery percentage. The Pi reads the level from BlueZ about every 30 seconds. Both places show *Unavailable* when BlueZ has no reading or the Pi is running an older sender.
+
 Use `sudo abtrack-pair status` to check the bond and `journalctl -u abtrackptpad-proxy -b` for sender logs. Run `sudo abtrack-pair unpair` to remove the configured pad's bond. To stop forwarding, run `sudo systemctl disable --now abtrackptpad-proxy`. To use the Mac's direct input again, select *Direct to this Mac* in *Connection* and click *Apply*.
 
 Rerun the Pi installer with `--host` to change the destination while keeping the existing key and bond. It also accepts `--port PORT` and `--key-file FILE`. UDP messages are authenticated with HMAC-SHA256. Finger coordinates travel in cleartext, so use a trusted LAN.

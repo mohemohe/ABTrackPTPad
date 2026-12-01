@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Forward a registered TK053's Bluetooth digitizer reports to ABTrackPTPad."""
+"""Forward a registered TK053's Bluetooth digitizer reports and battery level to ABTrackPTPad."""
 import argparse
 import configparser
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +20,7 @@ DEVICE = Path("/var/lib/abtrackptpad/device")
 HID_ID = "0005:0000248A:00008208"
 ADDRESS = re.compile(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}")
 MAGIC = b"ATP1"
+BATTERY_UNAVAILABLE = 0xff
 
 
 def clock():
@@ -83,10 +84,23 @@ def bus(*args):
         return None
 
 
+def bluez_device_path(address):
+    return f"/org/bluez/hci0/dev_{address.replace(':', '_')}"
+
+
+def bluez_battery(address):
+    value = bus("get-property", "org.bluez", bluez_device_path(address), "org.bluez.Battery1", "Percentage")
+    match = re.fullmatch(r"y ([0-9]{1,3})", value or "")
+    if match:
+        percentage = int(match[1])
+        if percentage <= 100:
+            return percentage
+    return BATTERY_UNAVAILABLE
+
+
 def bluez_connected(address, reconnect):
     """Some BlueZ configurations retain a UHID node after link loss."""
-    device = f"/org/bluez/hci0/dev_{address.replace(':', '_')}"
-    props = ("org.bluez", device, "org.bluez.Device1")
+    props = ("org.bluez", bluez_device_path(address), "org.bluez.Device1")
     state = bus("get-property", *props, "Connected")
     if state == "b true":
         return True
@@ -114,6 +128,7 @@ class Session:
         self.sender = secrets.token_bytes(16)
         self.nonce = None
         self.sequence = 0
+        self.battery_sequence = 0
         self.old_nonces = set()
 
     def signed(self, kind, body):
@@ -136,13 +151,20 @@ class Session:
                 self.old_nonces.add(self.nonce)
             self.nonce = nonce
             self.sequence = 0
+            self.battery_sequence = 0
         return True
 
-    def frame(self, kind, report=b""):
+    def frame(self, kind, payload=b""):
         if self.nonce is None:
             return None
-        self.sequence += 1
-        return self.signed(kind, self.sender + self.nonce + self.sequence.to_bytes(8, "big") + report)
+        # A lost or unsupported battery frame must not appear as a missing HID report.
+        if kind == b"B":
+            self.battery_sequence += 1
+            sequence = self.battery_sequence
+        else:
+            self.sequence += 1
+            sequence = self.sequence
+        return self.signed(kind, self.sender + self.nonce + sequence.to_bytes(8, "big") + payload)
 
 
 def stream(pad, address, destination, key, path, pool):
@@ -156,6 +178,9 @@ def stream(pad, address, destination, key, path, pool):
     last_loop = clock()
     next_link = next_dns = next_hello = next_keepalive = last_challenge = 0
     connection = resolution = None
+    battery_read = None
+    battery = None
+    next_battery_read = next_battery_send = 0
     try:
         while True:
             now = clock()
@@ -171,6 +196,16 @@ def stream(pad, address, destination, key, path, pool):
                 if selected_device(path) != address:
                     return
                 connection = pool.submit(bluez_connected, address, False)
+
+            if battery_read and battery_read.done():
+                value = battery_read.result()
+                if value != battery:
+                    battery = value
+                    next_battery_send = 0
+                battery_read = None
+                next_battery_read = now + 30
+            if battery_read is None and now >= next_battery_read:
+                battery_read = pool.submit(bluez_battery, address)
 
             if resolution and resolution.done():
                 new = resolution.result()
@@ -225,12 +260,19 @@ def stream(pad, address, destination, key, path, pool):
                         if session.nonce != previous_nonce:
                             logging.info("Authenticated Mac receiver")
                             reported = False
+                            next_keepalive = next_battery_send = now
                 if sock and now >= next_hello:
                     sock.send(session.hello())
                     next_hello = now + 0.5
                 if sock and session.nonce and now >= next_keepalive:
                     sock.send(session.frame(b"K"))
                     next_keepalive = now + 0.4
+                if sock and session.nonce and battery is not None and now >= next_battery_send:
+                    next_battery_send = now + 5
+                    try:
+                        sock.send(session.frame(b"B", bytes([battery])))
+                    except BlockingIOError:
+                        pass  # Retransmit the latest sample at the next interval.
             except OSError:
                 # Includes asynchronous ICMP errors when the Mac app is stopped.
                 if sock:
@@ -238,6 +280,8 @@ def stream(pad, address, destination, key, path, pool):
                     sock = None
                 time.sleep(0.1)
     finally:
+        if battery_read:
+            battery_read.cancel()
         if sock:
             sock.close()
 

@@ -14,6 +14,9 @@ struct ABTrackPTPadApp: App {
     var body: some Scene {
         MenuBarExtra("ABTrackPTPad", systemImage: menuIcon) {
             Text(status.summary)
+            if let level = status.batteryLevelText {
+                Text(L("Trackpad battery: %@", level))
+            }
             Divider()
             Button(L("Settings…")) {
                 NSApp.activate(ignoringOtherApps: true)

@@ -11,6 +11,7 @@ final class StatusModel: ObservableObject {
     @Published private(set) var accessibility = false
     @Published private(set) var inputMonitoring = false
     @Published private(set) var device: DeviceState = .disconnected
+    @Published private var proxyBatteryPercent: Int?
     @Published private(set) var lastReport: Date?
     @Published private(set) var reportsPerSecond = 0
     @Published private(set) var hidError: String?
@@ -29,7 +30,11 @@ final class StatusModel: ObservableObject {
     }, onConnection: { [weak self] connected in
         guard let self, self.usingProxy else { return }
         self.device = connected ? .connected(ptp: false) : .disconnected
+        if !connected { self.proxyBatteryPercent = nil }
         Log.write(connected ? "Proxy session connected" : "Proxy session disconnected")
+    }, onBattery: { [weak self] percent in
+        guard let self, self.proxyBatteryPercent != percent else { return }
+        self.proxyBatteryPercent = percent
     }, onReset: { [weak self] in
         self?.engine.cancelInput()
     }, onError: { [weak self] error in
@@ -78,6 +83,7 @@ final class StatusModel: ObservableObject {
         stopInput()
         usingProxy = config.enabled
         device = .disconnected
+        proxyBatteryPercent = nil
         hidError = nil
         lastReport = nil
         lastCount = 0
@@ -173,6 +179,11 @@ final class StatusModel: ObservableObject {
     }
 
     var launchAtLoginEffective: Bool { SMAppService.mainApp.status == .enabled }
+
+    var batteryLevelText: String? {
+        guard usingProxy, case .connected = device else { return nil }
+        return proxyBatteryPercent?.formatted(.percent) ?? L("Unavailable")
+    }
 
     var summary: String {
         if usingProxy {

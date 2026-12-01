@@ -75,10 +75,10 @@ private enum ProxyReceiverTests {
         body + HMAC<SHA256>.authenticationCode(for: body, using: key)
     }
 
-    static func reportPacket(_ seq: UInt64, _ nonce: Data, _ payload: [UInt8]? = nil) -> Data {
-        var data = Data((payload == nil ? "ATP1K" : "ATP1R").utf8) + sender + nonce
+    static func packet(_ kind: String, _ seq: UInt64, _ nonce: Data, _ payload: [UInt8] = []) -> Data {
+        var data = Data(("ATP1" + kind).utf8) + sender + nonce
         withUnsafeBytes(of: seq.bigEndian) { data.append(contentsOf: $0) }
-        if let payload { data.append(contentsOf: payload) }
+        data.append(contentsOf: payload)
         return signed(data)
     }
 
@@ -111,8 +111,10 @@ private enum ProxyReceiverTests {
         var times: [TimeInterval] = []
         var resets = 0
         var errors: [String?] = []
+        var batteries: [Int?] = []
         let receiver = ProxyReceiver(onReport: { data, time in reports.append(data); times.append(time) },
                                      onConnection: { statuses.append($0) },
+                                     onBattery: { batteries.append($0) },
                                      onReset: { resets += 1 }, onError: { errors.append($0) })
         defer { receiver.stop() }
         receiver.start(port: port, key: keyData)
@@ -124,16 +126,32 @@ private enum ProxyReceiverTests {
         try check(peer.receive() == nil, "invalid hello received a challenge")
 
         let nonce = try await challenge(peer, port)
+        try peer.send(packet("B", 200, nonce, [25]), to: port)
+        try check(try await challenge(peer, port) == nonce, "challenge changed after battery packet")
         try check(statuses.isEmpty, "unconfirmed connection")
-        try peer.send(reportPacket(0, nonce), to: port)
+        try peer.send(packet("K", 0, nonce), to: port)
         try await until("valid heartbeat") { statuses == [true] }
+        try check(batteries.isEmpty, "battery published before session confirmation")
+
+        var badBattery = packet("B", 100, nonce, [99])
+        badBattery[45] = 67
+        try peer.send(badBattery, to: port)
+        try other.send(packet("B", 100, nonce, [99]), to: port)
+        try peer.send(packet("B", 100, nonce, [101]), to: port)
+        try peer.send(packet("B", 100, nonce, [6, 7]), to: port)
+        try peer.send(packet("B", 8, nonce, [0]), to: port)
+        try peer.send(packet("B", 8, nonce, [36]), to: port)
+        try peer.send(packet("B", 7, nonce, [35]), to: port)
+        try peer.send(packet("B", 10, nonce, [100]), to: port)
+        try peer.send(packet("B", 11, nonce, [255]), to: port)
+        try await until("ordered authenticated battery readings") { batteries == [0, 100, nil] }
         var touch = [UInt8](repeating: 0, count: 20)
         touch[0] = 2
         touch[18] = 1
-        let frame = reportPacket(1, nonce, touch)
+        let frame = packet("R", 1, nonce, touch)
         var foreignTouch = touch
         foreignTouch[1] = 123
-        try other.send(reportPacket(1, nonce, foreignTouch), to: port)
+        try other.send(packet("R", 1, nonce, foreignTouch), to: port)
         try peer.send(frame, to: port)
         try peer.send(frame, to: port)
         try await until("first frame") { reports.count == 1 }
@@ -141,27 +159,32 @@ private enum ProxyReceiverTests {
         try other.send(signed(Data("ATP1H".utf8) + sender), to: port)
         var invalid = touch
         invalid[18] = 5
-        try peer.send(reportPacket(20, nonce, invalid), to: port)
-        try peer.send(reportPacket(3, nonce, touch), to: port)
-        try peer.send(reportPacket(2, nonce, touch), to: port)
+        try peer.send(packet("R", 20, nonce, invalid), to: port)
+        try peer.send(packet("R", 3, nonce, touch), to: port)
+        try peer.send(packet("R", 2, nonce, touch), to: port)
         let neutral = [UInt8](repeating: 0, count: 20)
-        try peer.send(reportPacket(4, nonce, neutral), to: port)
-        try peer.send(reportPacket(5, nonce, touch), to: port)
+        try peer.send(packet("R", 4, nonce, neutral), to: port)
+        try peer.send(packet("R", 5, nonce, touch), to: port)
         try await until("gap and clean touch") { reports.count == 2 && resets == 1 }
         try check(reports == [touch, touch] && times[1] >= times[0], "unexpected report or timestamp")
         try check(other.receive() == nil, "second endpoint took over a live session")
 
-        // Duplicate hellos and R packets cannot extend the lifetime of this nonce.
+        // Only fresh input or a keepalive can extend the lifetime of this nonce.
         try await Task.sleep(for: .seconds(1.2))
         try check(try await challenge(peer, port) == nonce, "session expired early")
-        try peer.send(reportPacket(5, nonce, touch), to: port)
+        try peer.send(packet("R", 5, nonce, touch), to: port)
+        try peer.send(packet("B", 12, nonce, [46]), to: port)
+        try await until("battery update during idle input") { batteries.last == 46 }
         try await until("timeout from last fresh sequence", timeout: 1.3) { statuses == [true, false] }
         try check(resets == 2, "disconnect did not release held input")
         let fresh = try await challenge(peer, port)
         try check(fresh != nonce, "expired hello replayed old challenge")
-        try peer.send(reportPacket(16, nonce, touch), to: port)
-        try peer.send(reportPacket(0, fresh, touch), to: port)
+        try peer.send(packet("R", 16, nonce, touch), to: port)
+        try peer.send(packet("R", 0, fresh, touch), to: port)
         try await until("fresh sender session") { statuses == [true, false, true] && reports.count == 3 }
+        try peer.send(packet("B", 100, nonce, [99]), to: port)
+        try peer.send(packet("B", 1, fresh, [32]), to: port)
+        try await until("battery sequence belongs to new session") { batteries == [0, 100, nil, 46, 32] }
         receiver.stop()
         receiver.start(port: port, key: keyData)
         try await Task.sleep(for: .milliseconds(100))
